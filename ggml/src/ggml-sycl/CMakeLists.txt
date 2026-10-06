@@ -208,6 +208,27 @@ else()
 endif()
 target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_DNNL=${GGML_SYCL_DNNL})
 
+# Unified Runtime loads the Level Zero/OpenCL adapters dynamically.  Recent
+# oneAPI releases make those adapters depend on libumf, but libumf is not
+# linked directly by ggml-sycl, so the normal linker RUNPATH does not contain
+# its directory.  Without it, sycl-ls reports zero platforms even though
+# Vulkan and Level Zero can see the Intel GPU.
+find_library(GGML_SYCL_UMF_LIBRARY
+    NAMES umf
+    HINTS
+        "$ENV{ONEAPI_ROOT}/2026.0/lib"
+        "/opt/intel/oneapi/2026.0/lib"
+        "/opt/intel/oneapi/umf/1.1/lib"
+)
+if (GGML_SYCL_UMF_LIBRARY)
+    get_filename_component(GGML_SYCL_UMF_LIBRARY_DIR "${GGML_SYCL_UMF_LIBRARY}" DIRECTORY)
+    set_property(TARGET ggml-sycl APPEND PROPERTY BUILD_RPATH "${GGML_SYCL_UMF_LIBRARY_DIR}")
+    set_property(TARGET ggml-sycl APPEND PROPERTY INSTALL_RPATH "${GGML_SYCL_UMF_LIBRARY_DIR}")
+    message(STATUS "SYCL runtime RPATH: ${GGML_SYCL_UMF_LIBRARY_DIR}")
+else()
+    message(WARNING "libumf was not found; SYCL Level Zero adapters may fail to load at runtime")
+endif()
+
 if (GGML_SYCL_F16)
     add_compile_definitions(GGML_SYCL_F16)
 endif()
