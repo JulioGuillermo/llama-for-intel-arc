@@ -815,6 +815,10 @@ struct vk_device_struct {
     bool coopmat_m1_get_coordinate {};
     bool coopmat_support_16x16x16_f16acc {};
     bool coopmat_support_16x8x16_f16acc {};
+    // Intel Xe/XMX exposes an 8x16x16 cooperative-matrix shape.
+    // Flash Attention needs a separate shader variant for that shape.
+    bool coopmat_support_8x16x16_f32acc {};
+    bool coopmat_support_8x16x16_f16acc {};
     bool coopmat_support_16x16x16_f32acc {};
     bool coopmat1_fa_support {};
     uint32_t coopmat_m;
