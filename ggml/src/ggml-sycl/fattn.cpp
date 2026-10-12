@@ -12,6 +12,8 @@
 
 
 #include <sycl/sycl.hpp>
+#include <cstdlib>
+#include <cstring>
 #include "dpct/helper.hpp"
 #include "common.hpp"
 #include "fattn-common.hpp"
@@ -273,9 +275,19 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             }
         } else {
             if (Q->ne[1] <= 2) {
-                // TILE is faster for quantized KV decode on Xe2 (BMG); keep VEC on untested archs
+                // TILE is faster for quantized KV decode on Xe2 (BMG, LNL); keep VEC on untested archs.
+                // LNL (Ornith 9B / Gemma 4 12B, 16k ctx, q8_0 KV): 10.2 -> 14.5 and 5.3 -> 9.6 t/s.
+                // GGML_SYCL_FA_QUANT_DECODE=vec|tile forces the kernel for A/B testing.
+                static const char * force = getenv("GGML_SYCL_FA_QUANT_DECODE");
+                if (force && strcmp(force, "tile") == 0) {
+                    return BEST_FATTN_KERNEL_TILE;
+                }
+                if (force && strcmp(force, "vec") == 0) {
+                    return BEST_FATTN_KERNEL_VEC;
+                }
                 const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
-                if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31) {
+                if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
+                    arch == gpu_arch::intel_gpu_lnl_m) {
                     return BEST_FATTN_KERNEL_TILE;
                 }
                 return BEST_FATTN_KERNEL_VEC;

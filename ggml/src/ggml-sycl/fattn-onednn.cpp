@@ -75,7 +75,12 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
         if (!k_ok || !v_ok) {
             return false;
         }
-        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 1024)) {
+        // Below this KV length the dequant is assumed not to pay off and TILE runs instead,
+        // but TILE has no XMX path: on LNL the dequant + SDPA matches F16 even at n_kv=512
+        // (Gemma 4 12B q8_0 pp512: 256 -> 334 t/s). GGML_SYCL_FA_ONEDNN_QUANT_MIN_KV overrides.
+        static const int64_t quant_min_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_QUANT_MIN_KV",
+            ggml_sycl_info().devices[ggml_sycl_get_device()].hw_info.arch == gpu_arch::intel_gpu_lnl_m ? 0 : 1024);
+        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < quant_min_kv)) {
             return false;
         }
         for (const ggml_tensor * t : {K, V}) {
