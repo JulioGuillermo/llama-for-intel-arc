@@ -14,6 +14,25 @@ die() {
     exit 1
 }
 
+# The Intel Arc / Lunar Lake optimizations live as commits on this branch. An
+# upstream update that drops them would still build fine, just slower, so fail
+# loudly instead. SKIP_INTEL_OPT_CHECK=1 builds anyway.
+check_intel_opt() {
+    local file="$ROOT_DIR/$1" marker="$2" what="$3"
+    if ! grep -q "$marker" "$file" 2>/dev/null; then
+        if [[ "${SKIP_INTEL_OPT_CHECK:-0}" == 1 ]]; then
+            echo "WARNING: missing Intel optimization: $what ($1)" >&2
+        else
+            die "missing Intel optimization: $what ($1). Re-apply the Intel Arc commits or set SKIP_INTEL_OPT_CHECK=1."
+        fi
+    fi
+}
+check_intel_opt ggml/src/ggml-vulkan/ggml-vulkan.cpp coopmat_support_8x16x16 "Vulkan 8x16x16 coopmat flash attention"
+check_intel_opt ggml/src/ggml-sycl/CMakeLists.txt GGML_SYCL_UMF_LIBRARY "SYCL libumf runtime path"
+check_intel_opt ggml/src/ggml-sycl/fattn.cpp GGML_SYCL_FA_QUANT_DECODE "SYCL quantized-KV decode on TILE"
+check_intel_opt ggml/src/ggml-sycl/fattn-onednn.cpp GGML_SYCL_FA_ONEDNN_QUANT_MIN_KV "SYCL quantized-KV prefill on oneDNN"
+echo "Intel Arc optimizations: present"
+
 if [[ ! -f "$ONEAPI_SETUP" ]]; then
     die "oneAPI setvars.sh not found at $ONEAPI_SETUP"
 fi
