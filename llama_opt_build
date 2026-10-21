@@ -32,6 +32,7 @@ check_intel_opt ggml/src/ggml-sycl/CMakeLists.txt GGML_SYCL_UMF_LIBRARY "SYCL li
 check_intel_opt ggml/src/ggml-sycl/fattn.cpp GGML_SYCL_FA_QUANT_DECODE "SYCL quantized-KV decode on TILE"
 check_intel_opt ggml/src/ggml-sycl/fattn-onednn.cpp GGML_SYCL_FA_ONEDNN_QUANT_MIN_KV "SYCL quantized-KV prefill on oneDNN"
 check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_OFF "SYCL q4_0-KV decode attention"
+check_intel_opt ggml/src/ggml-sycl/gated_delta_net.cpp GGML_SYCL_GDN_BLOCKED_OFF "SYCL token-blocked gated delta-net"
 echo "Intel Arc optimizations: present"
 
 if [[ ! -f "$ONEAPI_SETUP" ]]; then
