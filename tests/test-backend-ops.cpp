@@ -15908,6 +15908,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true,  true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 16, 4, 2, 1, true,  true));
+    // LOCAL-GDN-BLOCKED: SYCL token-blocked kernel (scalar gate, head 128, 16+ tokens): head counts of the local
+    // models, lengths around the 8/16/32-token blocks, 2 sequences, repeated V, permuted inputs, snapshot slots
+    for (int64_t heads : { 16, 32, 48 }) {
+        for (int64_t n_tok : { 16, 17, 31, 64, 100, 512 }) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, heads, 128, n_tok, 1));
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, heads, 128, n_tok, 1, 1, false, false, 3));
+        }
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, heads, 128, 64, 2));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, heads, 128, 64, 1, 2));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, heads, 128, 64, 2, 1, true));
+    }
     // chunked path: multi-chunk and non-multiple-of-chunk-size (chunk_size=64 GDN, 16 KDA)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  64, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 127, 1));
