@@ -21,6 +21,7 @@
 #include "fattn-vec.hpp"
 #include "fattn.hpp"
 #include "fattn-onednn.hpp"
+#include "fattn-dec.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
 
@@ -102,6 +103,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_VEC      = 100,
     BEST_FATTN_KERNEL_DPAS     = 120, // q4_0 / q8_0 K/V decode on Xe2 XMX
     BEST_FATTN_KERNEL_ONEDNN   = 150, // oneDNN SDPA: native F16 (PR #25222)
+    BEST_FATTN_KERNEL_DEC      = 160, // q4_0 KV decode, 1-4 query tokens (fattn-dec.cpp, from Prism)
     BEST_FATTN_KERNEL_TILE     = 200,
     BEST_FATTN_KERNEL_MKL      = 300,
 };
@@ -134,6 +136,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 #endif// SYCL_FLASH_ATTN
 
     if(!g_ggml_sycl_enable_flash_attention) return BEST_FATTN_KERNEL_NONE;
+
+    // generation / MTP-verify batches on a q4_0 cache read it directly (TILE dequantizes the whole cache per call).
+    // LNL, 16k ctx q4_0 KV: Bonsai 27B in Prism 10.8 t/s vs 8.6 with f16. GGML_SYCL_FA_DEC_OFF=1 disables it.
+    if (ggml_sycl_flash_attn_ext_dec_supported(dst)) {
+        return BEST_FATTN_KERNEL_DEC;
+    }
 
     const ggml_tensor * KQV   = dst;
     const ggml_tensor * Q     = dst->src[0];
@@ -391,6 +399,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_MKL:
             ggml_sycl_flash_attn_ext_mkl(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_DEC:
+            ggml_sycl_flash_attn_ext_dec(ctx, dst);
             break;
     }
 
