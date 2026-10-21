@@ -9231,6 +9231,37 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// LOCAL-DEC-SHAPES: decode-like mask, row r sees the first n_vis + r cache cells and the rest is -inf
+struct test_flash_attn_ext_causal : public test_flash_attn_ext {
+    int64_t n_vis;
+    float   q_range;
+
+    test_flash_attn_ext_causal(int64_t n_vis, float q_range, int64_t hsk, int64_t nh, int64_t nr2, int64_t kv, int64_t nb,
+                               std::array<int32_t, 4> perm, bool v_view)
+        : test_flash_attn_ext(hsk, hsk, nh, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0,
+                              GGML_TYPE_Q4_0, perm, true, v_view),
+          n_vis(n_vis), q_range(q_range) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",n_vis=" + std::to_string(n_vis) + ",q_range=" + std::to_string((int) q_range);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), -q_range, q_range);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        const int64_t ne0 = m->ne[0], nrows = ggml_nrows(m);
+        std::vector<ggml_fp16_t> data(ggml_nelements(m));
+        for (int64_t r = 0; r < nrows; ++r) {
+            const int64_t vis = std::min(ne0, n_vis + r % m->ne[1]);
+            for (int64_t i = 0; i < ne0; ++i) {
+                data[r*ne0 + i] = ggml_fp32_to_fp16(i < vis ? 0.0f : -INFINITY);
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -13250,6 +13281,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // mixed quant and Q1_0 test cases
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+
+    for (auto shape : std::vector<std::array<int64_t, 3>>{ {512, 1, 16}, {512, 2, 8}, {256, 8, 2}, {256, 4, 6}, {256, 4, 4} }) {
+        for (int64_t n_vis : { 1, 7, 100, 300, 1000 }) {
+            for (float q_range : { 1.0f, 20.0f, 100.0f, 450.0f }) {
+                for (int64_t nb : { 1, 2, 4 }) {
+                    for (bool v_view : { false, true }) {
+                        for (int64_t kv : { 256, 512, 1024 }) {
+                            if (n_vis > kv) continue;
+                            test_cases.emplace_back(new test_flash_attn_ext_causal(n_vis, q_range, shape[0], shape[1], shape[2], kv, nb,
+                                                                                   {0, 2, 1, 3}, v_view));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // LOCAL-DEC-SHAPES: q4_0 KV decode shapes (1-4 query tokens) of the models run on this box
+    // {head size, KV heads, query heads per KV head}: Gemma 4 12B global / 26B global / sliding, Qwen3.8 27B, Ornith 9B
+    for (auto shape : std::vector<std::array<int64_t, 3>>{ {512, 1, 16}, {512, 2, 8}, {256, 8, 2}, {256, 4, 6}, {256, 4, 4} }) {
+        for (int64_t kv : { 512, 4096 }) {
+            for (int64_t nb : { 1, 2, 3, 4 }) {
+                for (bool v_view : { false, true }) {
+                    for (auto perm : { std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3} }) {
+                        test_cases.emplace_back(new test_flash_attn_ext(shape[0], shape[0], shape[1], {shape[2], 1}, kv, nb,
+                            true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, perm, true, v_view));
+                    }
+                }
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F32));
