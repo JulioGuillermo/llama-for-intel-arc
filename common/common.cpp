@@ -1390,6 +1390,37 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
+    // --ctx-warmup: throwaway contexts first. On an Intel iGPU (SYCL) the first contexts of a process often run the
+    // large prompt matmuls 2-3x slower than later ones with the same kernels and sizes (where their buffers land);
+    // each one runs a full ubatch so its buffers are really used, then it is freed.
+    for (int i = 0; i < params.ctx_warmup; ++i) {
+        llama_context_params wparams = cparams;
+        wparams.samplers   = nullptr;
+        wparams.n_samplers = 0;
+        llama_context * wctx = llama_init_from_model(model, wparams);
+        if (wctx == NULL) {
+            COM_WRN("ctx warmup %d/%d: could not create the context, skipping the rest\n", i + 1, params.ctx_warmup);
+            break;
+        }
+        const int32_t n = (int32_t) std::min(llama_n_ubatch(wctx), llama_n_ctx(wctx));
+        llama_batch batch = llama_batch_init(n, 0, 1);
+        for (int32_t j = 0; j < n; ++j) {
+            batch.token[j]     = 0;
+            batch.pos[j]       = j;
+            batch.n_seq_id[j]  = 1;
+            batch.seq_id[j][0] = 0;
+            batch.logits[j]    = j == n - 1;
+        }
+        batch.n_tokens = n;
+        const auto t0 = ggml_time_us();
+        llama_decode(wctx, batch);
+        llama_synchronize(wctx);
+        COM_INF("ctx warmup %d/%d: %d tokens in %.0f ms\n", i + 1, params.ctx_warmup, n,
+                (ggml_time_us() - t0) / 1000.0);
+        llama_batch_free(batch);
+        llama_free(wctx);
+    }
+
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());

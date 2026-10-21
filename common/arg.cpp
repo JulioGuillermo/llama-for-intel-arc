@@ -1964,6 +1964,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_RETRIEVAL, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_DEBUG}));
     add_opt(common_arg(
+        {"--ctx-warmup"}, "N",
+        string_format("create, run once and free N throwaway contexts before the real one (default: %d). On an Intel "
+                      "iGPU (SYCL) the first contexts of a process often process prompts 2-3x slower than later ones "
+                      "(large matmuls in oneDNN, same kernels); 3 is usually enough", params.ctx_warmup),
+        [](common_params & params, int value) {
+            params.ctx_warmup = value;
+        }
+    ).set_env("LLAMA_ARG_CTX_WARMUP").set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_RETRIEVAL, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--spm-infill"},
         string_format(
             "use Suffix/Prefix/Middle pattern for infill (instead of Prefix/Suffix/Middle) as some models prefer this. (default: %s)",
