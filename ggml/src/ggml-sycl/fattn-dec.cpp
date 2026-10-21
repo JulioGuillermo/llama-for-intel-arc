@@ -1158,6 +1158,12 @@ static int fattn_dec_dpas_maxq() {  // 0 = DPAS kernel off; else it serves 1 .. 
     return v == 1 ? 256 : v;
 }
 
+// the Gemma 4 sliding-layer kernel (D 256, 2 query heads per KV head) on Xe2+ when the DPAS mode is off
+static bool fattn_dec_g2_xe2() {
+    static const bool on = ggml_sycl_device_is_xe2() && ggml_sycl_knob("GGML_SYCL_FA_DEC_G2", 1) != 0;
+    return on;
+}
+
 bool ggml_sycl_flash_attn_ext_dec_supported(const ggml_tensor * dst) {
     static const bool off = getenv("GGML_SYCL_FA_DEC_OFF") != nullptr;
     if (off) {
@@ -1177,7 +1183,11 @@ bool ggml_sycl_flash_attn_ext_dec_supported(const ggml_tensor * dst) {
            ((K->ne[0] == DEC_D && Q->ne[2] == 6 * K->ne[2]) || (maxq && K->ne[0] == 512 && Q->ne[2] == 16 * K->ne[2]) ||
             // Ornith / Qwen3.5 9B (head 256, 4 query heads per KV head): regular kernels only, the DPAS ones are 6-wide
             (!maxq && K->ne[0] == DEC_D && Q->ne[2] == 4 * K->ne[2]) ||
-            (maxq && K->ne[0] == DEC_D && Q->ne[2] == 2 * K->ne[2])) &&  // Gemma 4 sliding layers (256, 2)
+            // Gemma 4 sliding layers (256, 2): their DPAS kernel also runs on Xe2 without the rest of the DPAS mode.
+            // LNL, q4_0 KV at 16k: Gemma 4 12B 9.07 -> 10.66 t/s, 26B-A4B 12.38 -> 14.15, perplexity unchanged.
+            // The D 512 global layers stay off there: Gemma 4 12B perplexity 108 -> 236 with them, although every
+            // test-backend-ops shape passes. GGML_SYCL_FA_DEC_G2=0 disables the sliding ones.
+            ((maxq || fattn_dec_g2_xe2()) && K->ne[0] == DEC_D && Q->ne[2] == 2 * K->ne[2])) &&
            V->ne[0] == K->ne[0] && Q->ne[0] == K->ne[0] && V->ne[2] == K->ne[2] &&
            Q->ne[1] >= 1 && Q->ne[1] <= (maxq ? maxq : 4) && Q->ne[3] == K->ne[3] && V->ne[3] == K->ne[3] &&  // 5-8: TILE is faster (v3<6,8> 1172-1240 vs 1049 us @16K)
            !sinks && max_bias == 0.0f && softcap == 0.0f &&
