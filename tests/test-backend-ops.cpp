@@ -12588,6 +12588,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
     }
+    // LOCAL-GETROWS-STATE: recurrent state rows (GDN: 2 MB per row), the vectorized SYCL path, also from a view
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 524288, 2, 1, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 524288, 3, 2, 1, 1, true));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, 8192, 4, 3, 2, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 4100, 3, 2, 1, 1, false));
     for (ggml_type type : all_types) {
         for (int b : {1, 7}) {
             for (bool v : {false, true}) {
