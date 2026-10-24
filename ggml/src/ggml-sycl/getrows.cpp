@@ -15,6 +15,8 @@
 #include "dequantize.hpp"
 #include "getrows.hpp"
 
+#include <type_traits>
+
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void k_get_rows(
@@ -402,6 +404,34 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
     const size_t s11 = nb11 / ggml_element_size(src1);
     const size_t s12 = nb12 / ggml_element_size(src1);
     //const size_t s13 = nb13 / ggml_element_size(src1);
+
+    // same-type copy of long contiguous rows (the recurrent state of GDN / Mamba layers: one ~2 MB row per layer and
+    // token): 16 bytes per work-item instead of 4. LNL, Ornith 35B: 30 such rows per token at 104 us each.
+    constexpr bool same_type = std::is_same_v<src0_t, dst_t> && sizeof(dst_t) == 4;
+    static const bool vec_on = ggml_sycl_get_env("GGML_SYCL_GETROWS_VEC", 1) != 0;  // 0 = always the scalar kernel
+    if (same_type && vec_on && ne00 % 4 == 0 && ne00 >= 4096 && nb00 == sizeof(src0_t) && nb0 == sizeof(dst_t) &&
+        nb01 % 16 == 0 && nb02 % 16 == 0 && nb03 % 16 == 0 && s1 % 4 == 0 && s2 % 4 == 0 && s3 % 4 == 0 &&
+        (uintptr_t) src0_dd % 16 == 0 && (uintptr_t) dst_dd % 16 == 0) {
+        using vec4 = sycl::vec<dst_t, 4>;
+        const int64_t        nv = ne00 / 4;
+        const sycl::range<3> vnums(ne11 * ne12, ne10, (nv + SYCL_GET_ROWS_BLOCK_SIZE - 1) / SYCL_GET_ROWS_BLOCK_SIZE);
+        stream->parallel_for(
+            sycl::nd_range<3>(vnums * block_dims, block_dims),
+            [=](sycl::nd_item<3> it) {
+                const int64_t iv = it.get_group(2) * (int64_t) SYCL_GET_ROWS_BLOCK_SIZE + it.get_local_id(2);
+                if (iv >= nv) {
+                    return;
+                }
+                const int     i10 = it.get_group(1);
+                const int     i11 = it.get_group(0) / ne12;
+                const int     i12 = it.get_group(0) % ne12;
+                const int32_t i01 = src1_dd[i10*s10 + i11*s11 + i12*s12];
+                const vec4 * src_row = (const vec4 *) ((const char *) src0_dd + i01*nb01 + i11*nb02 + i12*nb03);
+                vec4 *       dst_row = (vec4 *) (dst_dd + i10*s1 + i11*s2 + i12*s3);
+                dst_row[iv] = src_row[iv];
+            });
+        return;
+    }
 
     {
         dpct::has_capability_or_fail(stream->get_device(),
