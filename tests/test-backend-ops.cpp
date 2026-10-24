@@ -13855,6 +13855,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (float n : {128.0f, 4096.0f, 32768.0f, 1048576.0f}) {
         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, n, 1.0f));
     }
+    // delta-net conv input: conv state followed by the transposed qkv of the ubatch
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, 512, 0, 16));
+    // LOCAL-35B-PERF: single-token mat-vecs of the Qwen 3.5/3.6 35B MoE (hidden 2048): GDN qkv / gate / out, attention q,
+    // shared expert, output head, and the routed experts (8 of 256)
+    for (auto mk : std::vector<std::array<int64_t, 3>>{ {GGML_TYPE_Q6_K, 8192, 2048}, {GGML_TYPE_Q4_K, 4096, 2048},
+                                                         {GGML_TYPE_Q4_K, 2048, 4096}, {GGML_TYPE_Q4_K, 8192, 2048},
+                                                         {GGML_TYPE_Q4_K, 512, 2048},  {GGML_TYPE_Q6_K, 2048, 512},
+                                                         {GGML_TYPE_Q6_K, 248320, 2048} }) {
+        test_cases.emplace_back(new test_mul_mat((ggml_type) mk[0], GGML_TYPE_F32, mk[1], 1, mk[2], {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512, 1, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 8, false, 2048, 1, 512));
 
     // embedding lookups: one token (decode) and one batch of 2048 tokens (prefill)
     for (int r : {16, 32768}) {
