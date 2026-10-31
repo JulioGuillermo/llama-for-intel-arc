@@ -35,6 +35,7 @@ check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_OFF "SYCL q4_0
 check_intel_opt ggml/src/ggml-sycl/gated_delta_net.cpp GGML_SYCL_GDN_BLOCKED_OFF "SYCL token-blocked gated delta-net"
 check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_G8 "SYCL q4_0-KV decode attention for GQA 8 (35B MoE)"
 check_intel_opt ggml/src/ggml-sycl/getrows.cpp GGML_SYCL_GETROWS_VEC "SYCL vectorized get_rows for recurrent state rows"
+check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_G4 "SYCL q4_0-KV DPAS decode attention for GQA 4 (9B, Spark 4B)"
 echo "Intel Arc optimizations: present"
 
 if [[ ! -f "$ONEAPI_SETUP" ]]; then
