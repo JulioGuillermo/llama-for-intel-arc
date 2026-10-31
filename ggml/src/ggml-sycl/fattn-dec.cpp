@@ -782,8 +782,9 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
     const int probe_env = ggml_sycl_knob("GGML_SYCL_FA_DEC_DPAS_PROBE", 0);
     const int        probe     = probe_env;  // phase probe: bit0 skip Q.K, bit1 skip P.V, bit2 skip softmax, bit3 Q.K loads only (no DPAS / scale math)
     // ARC-LAB: GGML_SYCL_FA_DEC_PF: prefetch the next phase's key rows while this phase computes (the probes showed Q.K and
-    // P.V serialised behind the loads): 1 = into L1 (default), 2 = into L3, 0 = off
-    const int        pf        = ggml_sycl_knob("GGML_SYCL_FA_DEC_PF", 1);
+    // P.V serialised behind the loads): 1 = into L1 (default), 2 = into L3, 0 = off. Off by default for 4 rows per token
+    // (one half-empty tile, the loads alone are the work): LNL Spark X 2.6 4B tg 16K / 46K 28.2 / 24.5 -> 28.7 / 25.7.
+    const int        pf        = ggml_sycl_knob("GGML_SYCL_FA_DEC_PF", G == 4 ? 0 : 1);
 
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<dp_short8, 1> sQ8(sycl::range<1>(RT * NB * 16), cgh);   // [tile][block][lane] -> 8 rows
@@ -1176,6 +1177,16 @@ static int fattn_dec_g8_mode() {
     return mode;
 }
 
+// Head 256, 4 query heads per KV head (Ornith 9B, Qwen3.5 9B, the global layers of Spark X 2.6 4B), 1-4 query tokens:
+// GGML_SYCL_FA_DEC_G4 = 0 off (TILE), 1 regular kernels, 2 DPAS kernel (Xe2+; 4 rows per token; default there).
+static int fattn_dec_g4_mode() {
+    static const int mode = [] {
+        const int m = ggml_sycl_knob("GGML_SYCL_FA_DEC_G4", ggml_sycl_device_is_xe2() ? 2 : 1);
+        return m == 2 && !ggml_sycl_device_is_xe2() ? 1 : m;
+    }();
+    return mode;
+}
+
 bool ggml_sycl_flash_attn_ext_dec_supported(const ggml_tensor * dst) {
     static const bool off = getenv("GGML_SYCL_FA_DEC_OFF") != nullptr;
     if (off) {
@@ -1193,8 +1204,10 @@ bool ggml_sycl_flash_attn_ext_dec_supported(const ggml_tensor * dst) {
     return K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 && Q->type == GGML_TYPE_F32 &&
            // Bonsai 2 27B (head 256, 6 query heads per KV head); with the DPAS kernel also Gemma 4's global layers (512, 16)
            ((K->ne[0] == DEC_D && Q->ne[2] == 6 * K->ne[2]) || (maxq && K->ne[0] == 512 && Q->ne[2] == 16 * K->ne[2]) ||
-            // Ornith / Qwen3.5 9B (head 256, 4 query heads per KV head): regular kernels only, the DPAS ones are 6-wide
-            (!maxq && K->ne[0] == DEC_D && Q->ne[2] == 4 * K->ne[2]) ||
+            // Ornith / Qwen3.5 9B, Spark X 2.6 (head 256, 4 query heads per KV head): regular kernels without the DPAS
+            // mode (its 6-wide kernels do not fit), or their own 4-row DPAS kernel, 1-4 tokens
+            (fattn_dec_g4_mode() && K->ne[0] == DEC_D && Q->ne[2] == 4 * K->ne[2] && (!maxq || fattn_dec_g4_mode() == 2) &&
+             Q->ne[1] <= 4) ||
             // Gemma 4 sliding layers (256, 2): their DPAS kernel also runs on Xe2 without the rest of the DPAS mode.
             // LNL, q4_0 KV at 16k: Gemma 4 12B 9.07 -> 10.66 t/s, 26B-A4B 12.38 -> 14.15, perplexity unchanged.
             // The D 512 global layers stay off there: Gemma 4 12B perplexity 108 -> 236 with them, although every
@@ -1228,6 +1241,8 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const bool g2   = !d512 && Q->ne[2] == 2 * K->ne[2];  // Gemma 4 sliding layers: DPAS kernel only, token chunks of 8
     const bool g8   = !d512 && Q->ne[2] == 8 * K->ne[2];  // Qwen 3.5/3.6 MoE: regular or DPAS kernels, 1-4 tokens
     const bool g8d  = g8 && fattn_dec_g8_mode() == 2;
+    const bool g4   = !d512 && Q->ne[2] == 4 * K->ne[2];  // head 256, 4 query heads per KV head: regular or DPAS, 1-4 tokens
+    const bool g4d  = g4 && fattn_dec_g4_mode() == 2;
     const int nq   = d512 ? (ne01 <= 1 ? 1 : 2) : g2 ? (ne01 <= 1 ? 1 : 8) : ne01 <= 1 ? 1 : ne01 <= 2 ? 2 : ne01 <= 4 ? 4 : 8;
     // keys per tile (must match the instantiations below); DPAS: 16 x KG
     // SLM-staged K/V tiles (128 keys) for single-token decode: 48K 432 -> 247 us with the split count below. For 2+ tokens
@@ -1260,9 +1275,10 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
         }
     }
     const int  bl   = (b2d ? 1 : 0) | ((ggml_sycl_knob("GGML_SYCL_FA_DEC_GRF", 256) == 256 && nq >= 4) ? 2 : 0);
-    const int nq5 = (dpas && !d512 && !g2 && !g8 && ne01 == 5) ? nq5_env : 0;
-    const bool stage = dpas && stage_env && !d512 && !g2 && !g8 && (nq == 1 || nq5 == 2) && !(b2d && b2d_env >= 2 && nq == 1);
+    const int nq5 = (dpas && !d512 && !g2 && !g8 && !g4 && ne01 == 5) ? nq5_env : 0;
+    const bool stage = dpas && stage_env && !d512 && !g2 && !g8 && !g4 && (nq == 1 || nq5 == 2) && !(b2d && b2d_env >= 2 && nq == 1);
     const int tk   = (d512 || g2 || g8d) ? (nq == 1 ? 256 : 128)
+                   : g4d ? (nq <= 2 ? 256 : 128)
                    : g8 ? (nq == 4 ? 64 : 128)
                    : nq5 == 3 ? 256
                    : (stage || nq5) ? 128
@@ -1277,7 +1293,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int xe_cores = std::max(1, ggml_sycl_info().devices[ctx.device].nsm * 2);
     const int wave     = xe_cores * (nq <= 2 ? 4 : 2);
     const int target = target_env ? target_env
-                     : ((dpas && !d512 && !g2 && !g8) || g8d) ? std::max(1, wave / std::max(1, (int) K->ne[2]))
+                     : ((dpas && !d512 && !g2 && !g8 && !g4) || g8d || g4d) ? std::max(1, wave / std::max(1, (int) K->ne[2]))
                      : std::max(64, 256 / std::max(1, (int) K->ne[2]));
     const int ntiles = (ne11 + tk - 1) / tk;
     int nsplit       = std::max(1, std::min(target, ntiles));
@@ -1337,7 +1353,18 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
             default: FATTN_DEC_DPASG8(4, 8, 2); break;   // 32 rows = 4 tiles, as Gemma's D 512 2-token kernel
         }
 #undef FATTN_DEC_DPASG8
-    } else if (g8) {
+    } else if (g4d) {
+#define FATTN_DEC_DPASG4(NQ_, KG_, TC_) fattn_dec_q4_0_dpas<DEC_D, 4, NQ_, KG_, TC_>((const char *) Q->data, (const char *) K->data, \
+        (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01, (int) Q->ne[2], ne11,            \
+        (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2],           \
+        V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
+        switch (nq) {
+            case 1:  FATTN_DEC_DPASG4(1, 16, 1); break;  // 4 rows (1 tile, half empty)
+            case 2:  FATTN_DEC_DPASG4(2, 16, 1); break;  // 8 rows = 1 tile
+            default: FATTN_DEC_DPASG4(4, 8, 2); break;   // 16 rows = 2 tiles, as the 8-head 2-token kernel
+        }
+#undef FATTN_DEC_DPASG4
+    } else if (g8 || g4) {
         // regular kernels below
     } else if (nq5 == 1) {
         FATTN_DEC_DPAS(5, 8, 2);
@@ -1405,7 +1432,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     };
     if (g8 && !g8d) {
         run_regular(std::integral_constant<int, 8>{});
-    } else if (!dpas && !d512 && !g2 && !g8) {
+    } else if (!dpas && !d512 && !g2 && !g8 && !g4d) {
         if (Q->ne[2] == 4 * K->ne[2]) {
             run_regular(std::integral_constant<int, 4>{});
         } else {
