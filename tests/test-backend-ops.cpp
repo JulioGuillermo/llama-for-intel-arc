@@ -13304,8 +13304,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // LOCAL-DEC-SHAPES: q4_0 KV decode shapes (1-4 query tokens) of the models run on this box
     // {head size, KV heads, query heads per KV head}: Gemma 4 12B global / 26B global / sliding, Qwen3.8 27B, Ornith 9B,
-    // Ornith / Qwen 3.6 35B MoE
-    for (auto shape : std::vector<std::array<int64_t, 3>>{ {512, 1, 16}, {512, 2, 8}, {256, 8, 2}, {256, 4, 6}, {256, 4, 4}, {256, 2, 8} }) {
+    // Ornith / Qwen 3.6 35B MoE, LFM3 (head 128)
+    for (auto shape : std::vector<std::array<int64_t, 3>>{ {512, 1, 16}, {512, 2, 8}, {256, 8, 2}, {256, 4, 6}, {256, 4, 4}, {256, 2, 8},
+                                                           {128, 4, 4} }) {
         for (int64_t kv : { 512, 4096 }) {
             for (int64_t nb : { 1, 2, 3, 4 }) {
                 for (bool v_view : { false, true }) {
