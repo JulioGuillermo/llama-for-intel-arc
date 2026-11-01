@@ -766,14 +766,15 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
     constexpr int RP   = RT * 8;
     constexpr int TK   = 16 * KG;            // keys per tile (KG groups of 16, one key per lane)
     constexpr int NB   = D / QK4_0;          // q4_0 blocks per row (8 at D 256, 16 at D 512)
-    constexpr int NSG  = DEC_WG / 16;        // 16 subgroups
+    constexpr int WG   = D == 128 ? 128 : DEC_WG; // D 128: 8 subgroups, each still owning 16 head dims in P.V
+    constexpr int NSG  = WG / 16;            // 16 subgroups (8 at D 128)
     constexpr int NCH  = (RT + TC - 1) / TC; // row-tile chunks per key group in the Q.K phase
     constexpr int DPS  = D / NSG;            // head dims per subgroup in P.V (16 at D 256, 32 at D 512): all in one block
     constexpr int XT   = DPS / 8;            // 8-dim output tiles per subgroup
     constexpr int R16  = (R + 15) / 16 * 16; // P.V computes O^T = V^T P^T: rows are the 16-wide N side
     constexpr int RT16 = R16 / 16;
     constexpr int PS   = TK + 16;            // f16 row stride of P ([row][key]); 32-byte aligned rows, fewer bank conflicts
-    static_assert(D % 256 == 0 && DPS % 16 == 0 && DPS <= QK4_0, "shape");
+    static_assert((D == 128 || D % 256 == 0) && DPS % 16 == 0 && DPS <= QK4_0, "shape");
     constexpr int RW   = NB * 18 / 4;        // dwords per q4_0 key row (36 at D 256)
     constexpr int SW   = RW + 1;             // SLM row stride (odd: no bank conflicts on lane = key reads)
     static_assert(ST == 0 || (D == 256 && RW % 4 == 0), "staging is sized for D 256");
@@ -795,7 +796,7 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
         sycl::local_accessor<float, 1>     sL(sycl::range<1>(R16), cgh);
         sycl::local_accessor<float, 1>     sA(sycl::range<1>(R16), cgh);
         sycl::local_accessor<uint32_t, 1>  sKV(sycl::range<1>(ST ? TK * SW : 1), cgh);  // staged K or V tile
-        const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * nqc, nkvh, (size_t) nsplit * DEC_WG), sycl::range<3>(1, 1, DEC_WG));
+        const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * nqc, nkvh, (size_t) nsplit * WG), sycl::range<3>(1, 1, WG));
         auto kern = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
                 const int tid   = it.get_local_id(2);
                 const int split = it.get_group(2);
@@ -809,7 +810,7 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
                 short *   sPs   = (short *) &sP[0];
 
                 // Q -> int8 per (row, block), RNE; padded rows / tokens past ne01 are zero
-                for (int e = tid; e < RP * NB; e += DEC_WG) {
+                for (int e = tid; e < RP * NB; e += WG) {
                     const int r = e / NB, b = e % NB, c = c0 + r / G, g = r % G;
                     float     x[QK4_0];
                     float     amax = 0.0f;
@@ -830,7 +831,7 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
                         sQs[((t * NB + b) * 16 + l) * 8 + m] = (short) ((lo & 0xFF) | ((hi & 0xFF) << 8));
                     }
                 }
-                for (int e = tid; e < R16 * PS; e += DEC_WG) {
+                for (int e = tid; e < R16 * PS; e += WG) {
                     sPs[e] = 0;  // padded rows keep P = 0
                 }
                 if (tid < R16) {
@@ -867,11 +868,11 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
                 // coalesced copy of the tile's key rows (keys past k_end repeat key k_begin, as the direct path)
                 // 16-byte loads (a 144-byte row = 9, rows 16-byte aligned), all issued before any SLM store so they overlap
                 auto stage = [&](const char * base, int64_t nb, int t0) {
-                    constexpr int RV = RW / 4, NV = TK * RV, PER = (NV + DEC_WG - 1) / DEC_WG;
+                    constexpr int RV = RW / 4, NV = TK * RV, PER = (NV + WG - 1) / WG;
                     sycl::uint4 v[PER];
 #pragma unroll
                     for (int i = 0; i < PER; ++i) {
-                        const int e = tid + i * DEC_WG;
+                        const int e = tid + i * WG;
                         if (e < NV) {
                             const int key = e / RV, q = e - key * RV;
                             const int j   = t0 + key < k_end ? t0 + key : k_begin;
@@ -880,7 +881,7 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
                     }
 #pragma unroll
                     for (int i = 0; i < PER; ++i) {
-                        const int e = tid + i * DEC_WG;
+                        const int e = tid + i * WG;
                         if (e < NV) {
                             const int key = e / RV, q = e - key * RV, o = key * SW + 4 * q;
                             sKV[o] = v[i][0]; sKV[o + 1] = v[i][1]; sKV[o + 2] = v[i][2]; sKV[o + 3] = v[i][3];
@@ -893,7 +894,7 @@ static void fattn_dec_q4_0_dpas(const char * Q, const char * K, const char * V, 
                     if (pf == 0 || t0n >= k_end) {
                         return;
                     }
-                    for (int e = tid; e < TK * 3; e += DEC_WG) {
+                    for (int e = tid; e < TK * 3; e += WG) {
                         const int j = t0n + e / 3;
                         if (j < k_end) {
                             void * pa = (void *) (base + (int64_t) j * nb + (e % 3) * 64);
@@ -1208,6 +1209,8 @@ bool ggml_sycl_flash_attn_ext_dec_supported(const ggml_tensor * dst) {
             // mode (its 6-wide kernels do not fit), or their own 4-row DPAS kernel, 1-4 tokens
             (fattn_dec_g4_mode() && K->ne[0] == DEC_D && Q->ne[2] == 4 * K->ne[2] && (!maxq || fattn_dec_g4_mode() == 2) &&
              Q->ne[1] <= 4) ||
+            // LFM3 (head 128, 4 query heads per KV head): the same 4-row DPAS kernel with 128-thread work-groups only
+            (fattn_dec_g4_mode() == 2 && K->ne[0] == 128 && Q->ne[2] == 4 * K->ne[2] && Q->ne[1] <= 4) ||
             // Gemma 4 sliding layers (256, 2): their DPAS kernel also runs on Xe2 without the rest of the DPAS mode.
             // LNL, q4_0 KV at 16k: Gemma 4 12B 9.07 -> 10.66 t/s, 26B-A4B 12.38 -> 14.15, perplexity unchanged.
             // The D 512 global layers stay off there: Gemma 4 12B perplexity 108 -> 236 with them, although every
@@ -1241,6 +1244,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
     const bool g2   = !d512 && Q->ne[2] == 2 * K->ne[2];  // Gemma 4 sliding layers: DPAS kernel only, token chunks of 8
     const bool g8   = !d512 && Q->ne[2] == 8 * K->ne[2];  // Qwen 3.5/3.6 MoE: regular or DPAS kernels, 1-4 tokens
     const bool g8d  = g8 && fattn_dec_g8_mode() == 2;
+    const bool d128 = K->ne[0] == 128;  // LFM3: 4-row DPAS kernel only
     const bool g4   = !d512 && Q->ne[2] == 4 * K->ne[2];  // head 256, 4 query heads per KV head: regular or DPAS, 1-4 tokens
     const bool g4d  = g4 && fattn_dec_g4_mode() == 2;
     const int nq   = d512 ? (ne01 <= 1 ? 1 : 2) : g2 ? (ne01 <= 1 ? 1 : 8) : ne01 <= 1 ? 1 : ne01 <= 2 ? 2 : ne01 <= 4 ? 4 : 8;
@@ -1354,7 +1358,8 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
         }
 #undef FATTN_DEC_DPASG8
     } else if (g4d) {
-#define FATTN_DEC_DPASG4(NQ_, KG_, TC_) fattn_dec_q4_0_dpas<DEC_D, 4, NQ_, KG_, TC_>((const char *) Q->data, (const char *) K->data, \
+#define FATTN_DEC_DPASG4(NQ_, KG_, TC_) do { if (d128) FATTN_DEC_DPASG4_D(128, NQ_, KG_, TC_); else FATTN_DEC_DPASG4_D(DEC_D, NQ_, KG_, TC_); } while (0)
+#define FATTN_DEC_DPASG4_D(D_, NQ_, KG_, TC_) fattn_dec_q4_0_dpas<D_, 4, NQ_, KG_, TC_>((const char *) Q->data, (const char *) K->data, \
         (const char *) V->data, mdata, (float *) dst->data, parts.get(), meta.get(), scale, ne01, (int) Q->ne[2], ne11,            \
         (int) K->ne[2], (int) Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2],           \
         V->nb[3], nb31, nb33, ne33, nsplit, chunk, stream)
@@ -1364,6 +1369,7 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
             default: FATTN_DEC_DPASG4(4, 8, 2); break;   // 16 rows = 2 tiles, as the 8-head 2-token kernel
         }
 #undef FATTN_DEC_DPASG4
+#undef FATTN_DEC_DPASG4_D
     } else if (g8 || g4) {
         // regular kernels below
     } else if (nq5 == 1) {
@@ -1459,6 +1465,8 @@ void ggml_sycl_flash_attn_ext_dec(ggml_backend_sycl_context & ctx, ggml_tensor *
         };
         if (d512) {
             combine(std::integral_constant<int, 512>{});
+        } else if (d128) {
+            combine(std::integral_constant<int, 128>{});
         } else {
             combine(std::integral_constant<int, DEC_D>{});
         }
