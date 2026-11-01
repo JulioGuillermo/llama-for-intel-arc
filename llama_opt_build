@@ -36,6 +36,7 @@ check_intel_opt ggml/src/ggml-sycl/gated_delta_net.cpp GGML_SYCL_GDN_BLOCKED_OFF
 check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_G8 "SYCL q4_0-KV decode attention for GQA 8 (35B MoE)"
 check_intel_opt ggml/src/ggml-sycl/getrows.cpp GGML_SYCL_GETROWS_VEC "SYCL vectorized get_rows for recurrent state rows"
 check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_G4 "SYCL q4_0-KV DPAS decode attention for GQA 4 (9B, Spark 4B)"
+check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp "128-thread work-groups only" "SYCL q4_0-KV DPAS decode attention for head 128 (LFM3)"
 echo "Intel Arc optimizations: present"
 
 if [[ ! -f "$ONEAPI_SETUP" ]]; then
@@ -93,7 +94,7 @@ cmake -S "$ROOT_DIR" -B "$SYCL_BUILD" \
 
 echo "== Build SYCL =="
 cmake --build "$SYCL_BUILD" --config Release \
-    --target llama-server llama-bench \
+    --target llama-server llama-bench llama-cli llama-mtmd-cli llama-tts \
     -j "$JOBS"
 
 echo "== Configure Vulkan =="
@@ -112,7 +113,7 @@ cmake -S "$ROOT_DIR" -B "$VULKAN_BUILD" \
 
 echo "== Build Vulkan =="
 cmake --build "$VULKAN_BUILD" --config Release \
-    --target llama-server llama-bench \
+    --target llama-server llama-bench llama-cli llama-mtmd-cli llama-tts \
     -j "$JOBS"
 
 echo "== Validate SYCL device =="
