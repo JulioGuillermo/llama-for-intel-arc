@@ -37,6 +37,7 @@ check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_G8 "SYCL q4_0-
 check_intel_opt ggml/src/ggml-sycl/getrows.cpp GGML_SYCL_GETROWS_VEC "SYCL vectorized get_rows for recurrent state rows"
 check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_G4 "SYCL q4_0-KV DPAS decode attention for GQA 4 (9B, Spark 4B)"
 check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp "128-thread work-groups only" "SYCL q4_0-KV DPAS decode attention for head 128 (LFM3)"
+check_intel_opt ggml/src/ggml-sycl/ggml-sycl.cpp reorder_qw_q4_0_moe "SYCL reordered Q4_0 MoE experts (LFM2.5, Gemma 4 26B)"
 echo "Intel Arc optimizations: present"
 
 if [[ ! -f "$ONEAPI_SETUP" ]]; then
