@@ -538,6 +538,23 @@ static void dequantize_row_mxfp4_sycl_reorder(const void * vx, dst_t * y, const 
         });
 }
 
+// reordered NVFP4 (MoE expert slices, see reorder_qw_nvfp4_moe): [qs][d], one item per 16-value sub-block
+template <typename dst_t>
+static void dequantize_row_nvfp4_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    GGML_ASSERT(k % QK_NVFP4 == 0);
+    stream->parallel_for(sycl::range<1>((size_t) (k / QK_NVFP4_SUB)), [=](sycl::id<1> idx) {
+        const int64_t   s  = (int64_t) idx[0];
+        const uint8_t * qs = (const uint8_t *) vx + s * (QK_NVFP4_SUB / 2);
+        const float     d  = ggml_sycl_ue4m3_to_fp32(((const uint8_t *) vx)[k / 2 + s]);
+        dst_t *         yb = y + s * QK_NVFP4_SUB;
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+            yb[j]                    = ggml_sycl_cast<dst_t>(d * kvalues_mxfp4[qs[j] & 0x0F]);
+            yb[j + QK_NVFP4_SUB / 2] = ggml_sycl_cast<dst_t>(d * kvalues_mxfp4[qs[j] >> 4]);
+        }
+    });
+}
+
 template <typename dst_t>
 static void dequantize_row_nvfp4_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
     GGML_ASSERT(k % QK_NVFP4 == 0);
@@ -752,6 +769,9 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
             }
             return dequantize_row_mxfp4_sycl;
         case GGML_TYPE_NVFP4:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_nvfp4_sycl_reorder;
+            }
             return dequantize_row_nvfp4_sycl;
         case GGML_TYPE_F32:
             if constexpr (std::is_same_v<dst_t, sycl::half>) {

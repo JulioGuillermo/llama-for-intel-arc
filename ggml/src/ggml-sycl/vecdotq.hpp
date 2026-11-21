@@ -853,6 +853,51 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_MXFP4> {
         return d * sumi;
     }
 };
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_NVFP4> {
+    static constexpr ggml_type gtype = GGML_TYPE_NVFP4;
+
+    using nvfp4_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_NVFP4>;
+    using nvfp4_traits = typename nvfp4_block::traits;
+
+    // iqs is even: the lane takes sub-block iqs/2 (16 values, 8 bytes). In a sub-block, the low nibbles of bytes
+    // 0..7 are values 0..7 and the high nibbles values 8..15; the 64 q8_1 values of the block are contiguous in the
+    // reordered activation, so sub-block s pairs with q8_1 ints 4s..4s+3 and the ds of q8_1 block s/2.
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        constexpr int nsb = nvfp4_traits::vdr_mmvq / 2;  // sub-blocks per lane: 1 or 2
+        static_assert(nsb == 1 || nsb == 2, "vdr_mmvq must be 2 or 4");
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+        const int       s0   = iqs / 2;
+
+        int qv[2 * nsb];
+        if constexpr (nsb == 2) {
+            const sycl::int4 q = *reinterpret_cast<const sycl::int4 *>(base + ibx_offset.first + 8 * s0);
+            qv[0] = q.x(); qv[1] = q.y(); qv[2] = q.z(); qv[3] = q.w();
+        } else {
+            const sycl::int2 q = *reinterpret_cast<const sycl::int2 *>(base + ibx_offset.first + 8 * s0);
+            qv[0] = q.x(); qv[1] = q.y();
+        }
+        // s0 is even when nsb == 2, so both sub-blocks share the q8_1 block s0/2
+        const float d8 = static_cast<float>(q8_1_ds[s0 >> 1][0]);
+        float       sum = 0.0f;
+#pragma unroll
+        for (int t = 0; t < nsb; ++t) {
+            const int        s  = s0 + t;
+            const sycl::int4 u  = *reinterpret_cast<const sycl::int4 *>(q8_1_quant_ptr + 16 * s);
+            const sycl::int2 v0 = get_int_from_mxfp4(qv[2 * t]);
+            const sycl::int2 v1 = get_int_from_mxfp4(qv[2 * t + 1]);
+
+            int sumi = ggml_sycl_dp4a(v0.x(), u.x(), 0);
+            sumi     = ggml_sycl_dp4a(v1.x(), u.y(), sumi);
+            sumi     = ggml_sycl_dp4a(v0.y(), u.z(), sumi);
+            sumi     = ggml_sycl_dp4a(v1.y(), u.w(), sumi);
+            sum += ggml_sycl_ue4m3_to_fp32(base[d_offset.first + s]) * (float) sumi;
+        }
+        return d8 * sum;
+    }
+};
+
 #define VDR_Q4_0_Q8_1_MMVQ 2
 #define VDR_Q4_0_Q8_1_MMQ  4
 
