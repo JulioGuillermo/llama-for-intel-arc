@@ -41,6 +41,7 @@ check_intel_opt ggml/src/ggml-sycl/ggml-sycl.cpp reorder_qw_q4_0_moe "SYCL reord
 check_intel_opt ggml/src/ggml-sycl/ggml-sycl.cpp reorder_qw_nvfp4_moe "SYCL reordered NVFP4 MoE experts (Inkling 2)"
 check_intel_opt ggml/src/ggml-sycl/fattn.cpp "a mask per head" "SYCL flash attention with a mask per head (Inkling 2)"
 check_intel_opt ggml/src/ggml-sycl/ggml-sycl.cpp ggml_sycl_try_row_clip_fusion "SYCL row-clip and SITU fusions (Inkling 2)"
+check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_G3 "SYCL q4_0-KV DPAS decode attention for GQA 3 with sinks (Inkling 2)"
 echo "Intel Arc optimizations: present"
 
 if [[ ! -f "$ONEAPI_SETUP" ]]; then
