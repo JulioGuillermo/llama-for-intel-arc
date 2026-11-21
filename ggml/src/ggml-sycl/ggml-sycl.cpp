@@ -847,7 +847,8 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
             case GGML_TYPE_IQ3_S:
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_IQ4_XS:
-            case GGML_TYPE_MXFP4:{
+            case GGML_TYPE_MXFP4:
+            case GGML_TYPE_NVFP4:{
                 ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
                 tensor->extra                 = extra;
                 ctx->tensor_extras.push_back(extra);
@@ -3648,7 +3649,29 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     // the kernel indexes in 32-bit
     GGML_ASSERT(ggml_nelements(dst->src[0]) <= INT32_MAX);
 
-    scale_f32_sycl(src0_dd, dst_dd, scale, bias, ggml_nelements(dst->src[0]), main_stream);
+    const ggml_tensor * src0 = dst->src[0];
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        scale_f32_sycl(src0_dd, dst_dd, scale, bias, ggml_nelements(src0), main_stream);
+    } else {
+        // strided views, e.g. the gate and up halves of a fused gate_up MoE output (Inkling 2 SITU activation)
+        const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], n = ggml_nelements(dst);
+        const int64_t s01 = src0->nb[1], s02 = src0->nb[2], s03 = src0->nb[3], s00 = src0->nb[0];
+        const int64_t d01 = dst->nb[1], d02 = dst->nb[2], d03 = dst->nb[3], d00 = dst->nb[0];
+        const char * x = (const char *) src0_dd;
+        char *       y = (char *) dst_dd;
+        const int64_t nblk = (n + SYCL_SCALE_BLOCK_SIZE - 1) / SYCL_SCALE_BLOCK_SIZE;
+        main_stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nblk * SYCL_SCALE_BLOCK_SIZE), sycl::range<1>(SYCL_SCALE_BLOCK_SIZE)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t i = it.get_global_id(0);
+                if (i >= n) {
+                    return;
+                }
+                const int64_t i0 = i % ne0, i1 = (i / ne0) % ne1, i2 = (i / (ne0 * ne1)) % ne2, i3 = i / (ne0 * ne1 * ne2);
+                const float v = *(const float *) (x + i0 * s00 + i1 * s01 + i2 * s02 + i3 * s03);
+                *(float *) (y + i0 * d00 + i1 * d01 + i2 * d02 + i3 * d03) = scale * v + bias;
+            });
+    }
     /*
     DPCT1010:87: SYCL uses exceptions to report errors and does not use the
     error codes. The call was replaced with 0. You need to rewrite this code.
@@ -4955,6 +4978,58 @@ static bool reorder_qw_mxfp4_moe(uint8_t * data_device, size_t expert_bytes, int
     return true;
 }
 
+// Reorder each NVFP4 expert slice into [qs][d]: 32 nibble bytes per block, then the four UE4M3 sub-block scales
+// of each block; a few experts at a time through a small temporary, as reorder_qw_mxfp4_moe.
+static bool reorder_qw_nvfp4_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    GGML_ASSERT(expert_bytes % sizeof(block_nvfp4) == 0);
+    constexpr int nsub              = QK_NVFP4 / QK_NVFP4_SUB;
+    const int     blocks_per_expert = (int) (expert_bytes / sizeof(block_nvfp4));
+    const size_t  max_chunk_bytes   = 32u << 20;
+    const int64_t chunk_experts     = std::max<int64_t>(1, std::min<int64_t>(n_expert, (int64_t) (max_chunk_bytes / expert_bytes)));
+
+    sycl_reorder_temp_buffer tmp(stream, (size_t) chunk_experts * expert_bytes);
+    if (!tmp) {
+        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", __func__,
+                      (size_t) chunk_experts * expert_bytes);
+        return false;
+    }
+    uint8_t * tmp_buf = static_cast<uint8_t *>(tmp.ptr);
+
+    for (int64_t e0 = 0; e0 < n_expert; e0 += chunk_experts) {
+        const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
+        uint8_t *     chunk   = data_device + (size_t) e0 * expert_bytes;
+
+        sycl::event copy_event;
+        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
+        if (!g_ggml_sycl_use_async_mem_op) {
+            copy_event.wait();
+        }
+
+        const int total_blocks = blocks_per_expert * (int) n_chunk;
+        auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
+            const int           gb   = gb_;
+            const int           e    = gb / blocks_per_expert;
+            const int           ib   = gb % blocks_per_expert;
+            const block_nvfp4 * x    = (const block_nvfp4 *) (tmp_buf + (size_t) e * expert_bytes);
+            uint8_t *           base = chunk + (size_t) e * expert_bytes;
+
+            uint8_t * qs_ptr = base;
+            uint8_t * d_ptr  = qs_ptr + (QK_NVFP4 / 2) * (size_t) blocks_per_expert;
+
+            for (int j = 0; j < QK_NVFP4 / 2; ++j) {
+                qs_ptr[(size_t) ib * (QK_NVFP4 / 2) + j] = x[ib].qs[j];
+            }
+            for (int s = 0; s < nsub; ++s) {
+                d_ptr[(size_t) ib * nsub + s] = x[ib].d[s];
+            }
+        });
+        if (!g_ggml_sycl_use_async_mem_op) {
+            reorder_event.wait_and_throw();
+        }
+    }
+    return true;
+}
+
 static bool reorder_qw_q2_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
     GGML_ASSERT(offset == 0);
     return reorder_qw_planar<block_q2_K>(__func__, data_device, size, offsetof(block_q2_K, qs), QK_K / 4,
@@ -5090,6 +5165,8 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
                 return reorder_qw_q6_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_MXFP4:
                 return reorder_qw_mxfp4_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_NVFP4:
+                return reorder_qw_nvfp4_moe(data_device, src0->nb[2], src0->ne[2], stream);
             default:
                 return false;
         }
@@ -5176,8 +5253,18 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (src0->type == GGML_TYPE_Q4_0 && !q4_0_moe) {
         return;
     }
+    // GGML_SYCL_MOE_NVFP4_REORDER=0 keeps NVFP4 experts in their original layout (the AoS MoE mat-vec)
+    static const bool nvfp4_moe = ggml_sycl_get_env("GGML_SYCL_MOE_NVFP4_REORDER", 1) != 0;
+    if (src0->type == GGML_TYPE_NVFP4 && !nvfp4_moe) {
+        return;
+    }
     if (src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q3_K && src0->type != GGML_TYPE_Q4_K &&
-        src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4) {
+        src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 &&
+        src0->type != GGML_TYPE_NVFP4) {
+        return;
+    }
+    // The NVFP4 reorder kernels load 8-byte nibble groups and 16-byte activation groups.
+    if (src0->type == GGML_TYPE_NVFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
         return;
     }
     // The MXFP4 reorder kernels use 8-byte vector loads, so every expert slice must stay aligned.
@@ -6830,6 +6917,168 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
+// byte range [first, last] a tensor (or view) can touch
+static void ggml_sycl_tensor_extent(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
+    lo = (uintptr_t) t->data;
+    size_t last = ggml_type_size(t->type);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        last += (size_t) (t->ne[d] - 1) * t->nb[d];
+    }
+    hi = lo + last;
+}
+
+// A fused kernel reads tensors the original graph had already finished with: their buffers may have been
+// handed to the fused output by the allocator. Fuse only when the output does not overlap any input.
+static bool ggml_sycl_fusion_no_overlap(const ggml_tensor * out, std::initializer_list<const ggml_tensor *> ins) {
+    uintptr_t olo, ohi;
+    ggml_sycl_tensor_extent(out, olo, ohi);
+    for (const ggml_tensor * t : ins) {
+        uintptr_t lo, hi;
+        ggml_sycl_tensor_extent(t, lo, hi);
+        if (lo <= ohi && olo <= hi) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Inkling 2 fusions. Both patterns are pinned by op list and edges, and only their last node may be used outside.
+//
+// Row L2 clip (llama_model_inkling2::graph::clip, three per layer, Q / K / R):
+//   SQR(x) -> SUM_ROWS -> SQRT -> SCALE(s, b) -> FILL(t) -> DIV(fill, norm) -> CLAMP(lo, hi) -> MUL(x, clamp)
+//   out = x * clamp(t / (sqrt(sum(x^2)) * s + b), lo, hi), one sub-group per row.
+static int ggml_sycl_try_row_clip_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool on = ggml_sycl_get_env("GGML_SYCL_FUSE_ROW_CLIP", 1) != 0;
+    if (!on || !g_ggml_sycl_enable_fusion) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL,
+                                             GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL }, { i + 7 })) {
+        return 0;
+    }
+    if (!ggml_check_edges(cgraph, i, { { 1, 0, 0 }, { 2, 0, 1 }, { 3, 0, 2 }, { 4, 0, 3 }, { 5, 0, 4 }, { 5, 1, 3 },
+                                       { 6, 0, 5 } })) {
+        return 0;
+    }
+    ggml_tensor * const * n   = cgraph->nodes + i;
+    const ggml_tensor *   x   = n[0]->src[0];
+    ggml_tensor *         out = n[7];
+    if (!((out->src[0] == x && out->src[1] == n[6]) || (out->src[1] == x && out->src[0] == n[6]))) {
+        return 0;
+    }
+    for (int k = 0; k < 8; ++k) {
+        if (n[k]->type != GGML_TYPE_F32) {
+            return 0;
+        }
+    }
+    if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || !ggml_are_same_shape(x, out) ||
+        !ggml_is_contiguous(out) || n[6]->ne[0] != 1 || x->ne[0] > 4096 ||
+        // the final MUL may run in place on x: each lane rewrites only the elements it read, so that alias is safe
+        !((out->data == x->data && ggml_is_contiguous(x)) || ggml_sycl_fusion_no_overlap(out, { x }))) {
+        return 0;
+    }
+    const float s  = ggml_get_op_params_f32(n[3], 0);
+    const float b  = ggml_get_op_params_f32(n[3], 1);
+    const float t  = ggml_get_op_params_f32(n[4], 0);
+    const float lo = ggml_get_op_params_f32(n[6], 0);
+    const float hi = ggml_get_op_params_f32(n[6], 1);
+
+    const int64_t ne0 = x->ne[0], ne1 = x->ne[1], ne2 = x->ne[2], nrows = ggml_nrows(x);
+    const size_t  nb1 = x->nb[1], nb2 = x->nb[2], nb3 = x->nb[3];
+    const char *  xd  = (const char *) x->data;
+    float *       od  = (float *) out->data;
+    ctx.stream()->parallel_for(sycl::nd_range<1>(nrows * WARP_SIZE, WARP_SIZE),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int64_t r  = it.get_group(0);
+            const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+            const float * xr = (const float *) (xd + i1 * nb1 + i2 * nb2 + i3 * nb3);
+            float *       orow = od + r * ne0;
+            const int     l  = it.get_local_id(0);
+            float         ss = 0.0f;
+            for (int64_t j = l; j < ne0; j += WARP_SIZE) {
+                ss += xr[j] * xr[j];
+            }
+            ss = sycl::reduce_over_group(it.get_sub_group(), ss, sycl::plus<float>());
+            const float norm = sycl::sqrt(ss) * s + b;
+            float       f    = t / norm;
+            f = f < lo ? lo : (f > hi ? hi : f);
+            for (int64_t j = l; j < ne0; j += WARP_SIZE) {
+                orow[j] = xr[j] * f;
+            }
+        });
+    return 7;
+}
+
+// SITU activation (build_moe_ffn, LLM_FFN_SITU) on the gate and up views of the fused gate_up output:
+//   a = SCALE(TANH(SCALE(g))) * SIGMOID(g); u = SCALE(TANH(SCALE(up))); out = a * u
+// The up view sits between the two halves in the node list; it is a plain view of the same gate_up tensor.
+static int ggml_sycl_try_situ_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool on = ggml_sycl_get_env("GGML_SYCL_FUSE_SITU", 1) != 0;
+    if (!on || !g_ggml_sycl_enable_fusion || i + 9 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * const * n = cgraph->nodes + i;
+    if (n[5]->op != GGML_OP_VIEW) {
+        return 0;
+    }
+    const int        idx[9] = { i, i + 1, i + 2, i + 3, i + 4, i + 6, i + 7, i + 8, i + 9 };
+    const ggml_op    ops[9] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+                                GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL };
+    const int        outs[1] = { i + 9 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 9, ops, outs, 1)) {
+        return 0;
+    }
+    if (ggml_get_unary_op(n[1]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(n[3]) != GGML_UNARY_OP_SIGMOID ||
+        ggml_get_unary_op(n[7]) != GGML_UNARY_OP_TANH) {
+        return 0;
+    }
+    const ggml_tensor * g  = n[0]->src[0];
+    const ggml_tensor * up = n[5];
+    // edges: tanh(scale0), scale2(tanh), sigmoid(g), mul(scale2, sigmoid), scale6(up), tanh7(scale6), scale8(tanh7), mul9(mul4, scale8)
+    if (n[1]->src[0] != n[0] || n[2]->src[0] != n[1] || n[3]->src[0] != g || n[6]->src[0] != up ||
+        n[7]->src[0] != n[6] || n[8]->src[0] != n[7]) {
+        return 0;
+    }
+    if (!((n[4]->src[0] == n[2] && n[4]->src[1] == n[3]) || (n[4]->src[0] == n[3] && n[4]->src[1] == n[2]))) {
+        return 0;
+    }
+    if (!((n[9]->src[0] == n[4] && n[9]->src[1] == n[8]) || (n[9]->src[0] == n[8] && n[9]->src[1] == n[4]))) {
+        return 0;
+    }
+    ggml_tensor * out = n[9];
+    if (g->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(g, up) || !ggml_are_same_shape(g, out) || !ggml_is_contiguous(out) ||
+        g->nb[0] != sizeof(float) || up->nb[0] != sizeof(float) || !ggml_sycl_fusion_no_overlap(out, { g, up })) {
+        return 0;
+    }
+    const float s0 = ggml_get_op_params_f32(n[0], 0), b0 = ggml_get_op_params_f32(n[0], 1);
+    const float s2 = ggml_get_op_params_f32(n[2], 0), b2 = ggml_get_op_params_f32(n[2], 1);
+    const float s6 = ggml_get_op_params_f32(n[6], 0), b6 = ggml_get_op_params_f32(n[6], 1);
+    const float s8 = ggml_get_op_params_f32(n[8], 0), b8 = ggml_get_op_params_f32(n[8], 1);
+
+    const int64_t ne0 = out->ne[0], ne1 = out->ne[1], ne2 = out->ne[2], nel = ggml_nelements(out);
+    const size_t  g1 = g->nb[1], g2 = g->nb[2], g3 = g->nb[3];
+    const size_t  u1 = up->nb[1], u2 = up->nb[2], u3 = up->nb[3];
+    const char *  gd = (const char *) g->data;
+    const char *  ud = (const char *) up->data;
+    float *       od = (float *) out->data;
+    constexpr int wg = 256;
+    ctx.stream()->parallel_for(sycl::nd_range<1>(((nel + wg - 1) / wg) * wg, wg), [=](sycl::nd_item<1> it) {
+        const int64_t k = it.get_global_id(0);
+        if (k >= nel) {
+            return;
+        }
+        const int64_t i0 = k % ne0, i1 = (k / ne0) % ne1, i2 = (k / (ne0 * ne1)) % ne2, i3 = k / (ne0 * ne1 * ne2);
+        const float   gv = *(const float *) (gd + i0 * sizeof(float) + i1 * g1 + i2 * g2 + i3 * g3);
+        const float   uv = *(const float *) (ud + i0 * sizeof(float) + i1 * u1 + i2 * u2 + i3 * u3);
+        const float   a  = (sycl::tanh(gv * s0 + b0) * s2 + b2) * (1.0f / (1.0f + sycl::exp(-gv)));
+        const float   u  = sycl::tanh(uv * s6 + b6) * s8 + b8;
+        od[k] = a * u;
+    });
+    return 9;
+}
+
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -6872,6 +7121,20 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
 #endif
+        if (node->op == GGML_OP_SQR) {
+            const int skip = ggml_sycl_try_row_clip_fusion(*sycl_ctx, cgraph, i);
+            if (skip > 0) {
+                i += skip;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_SCALE) {
+            const int skip = ggml_sycl_try_situ_fusion(*sycl_ctx, cgraph, i);
+            if (skip > 0) {
+                i += skip;
+                continue;
+            }
+        }
         // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
         if (node->op == GGML_OP_GATED_DELTA_NET) {
             ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
@@ -7807,8 +8070,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_RMS_NORM_BACK:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_SCALE:
-            // the scale kernel is f32 only, and reads src0 flat
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+            // the scale kernel is f32 only; strided views take a slower indexed kernel
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CONT:
             return true;
         case GGML_OP_TRI:

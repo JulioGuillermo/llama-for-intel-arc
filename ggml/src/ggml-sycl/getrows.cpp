@@ -433,6 +433,29 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
         return;
     }
 
+    // short rows (Inkling 2: the relative-position bias gathers n_head = 24 values for each of n_kv x n_tokens rows):
+    // one work-item per element over a flat, grid-strided range. The row-per-work-group launch would leave most
+    // of each 256-wide group idle and, at long context, overflow the int range of the launch (16K x 512 x 256).
+    const int64_t n_elem = ne00 * ne10 * ne11 * ne12;
+    if (ne00 < SYCL_GET_ROWS_BLOCK_SIZE / 2 || (int64_t) ne11 * ne12 * ne10 * block_num_x * SYCL_GET_ROWS_BLOCK_SIZE > INT32_MAX) {
+        const int64_t wg     = SYCL_GET_ROWS_BLOCK_SIZE;
+        const int64_t ngroup = std::min<int64_t>((n_elem + wg - 1) / wg, (int64_t) 1 << 20);
+        stream->parallel_for(sycl::nd_range<1>(ngroup * wg, wg), [=](sycl::nd_item<1> it) {
+            for (int64_t i = it.get_global_id(0); i < n_elem; i += ngroup * wg) {
+                const int64_t i00 = i % ne00;
+                int64_t       r   = i / ne00;
+                const int64_t i10 = r % ne10;
+                r /= ne10;
+                const int64_t i11 = r % ne11;
+                const int64_t i12 = r / ne11;
+                const int64_t i01 = src1_dd[i10*s10 + i11*s11 + i12*s12];
+                const src0_t * src0_row = (const src0_t *) ((const char *) src0_dd + i01*nb01 + i11*nb02 + i12*nb03);
+                dst_dd[i10*s1 + i11*s2 + i12*s3 + i00] = src0_row[i00];
+            }
+        });
+        return;
+    }
+
     {
         dpct::has_capability_or_fail(stream->get_device(),
                                      {sycl::aspect::fp16});

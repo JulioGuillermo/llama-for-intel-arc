@@ -332,6 +332,30 @@ template <> struct block_q_t<GGML_TYPE_MXFP4> {
     static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }  // 1
 };
 
+template <> struct block_q_t<GGML_TYPE_NVFP4> {
+    struct traits {
+        static constexpr uint32_t qk       = QK_NVFP4;  // 64
+        static constexpr uint32_t qi       = QI_NVFP4;  // 8
+        static constexpr uint32_t qr       = QR_NVFP4;  // 2
+#ifndef GGML_SYCL_NVFP4_VDR
+#define GGML_SYCL_NVFP4_VDR 2
+#endif
+        static constexpr uint32_t vdr_mmvq = GGML_SYCL_NVFP4_VDR;  // vdr/2 16-value sub-blocks (8 bytes each) per lane and step
+    };
+
+    // NVFP4 reorder layout (per MoE expert slice): [qs0|qs1|...|qsN][d0|d1|...|dN]
+    // 32 nibble bytes per block, then the four UE4M3 sub-block scales of each block.
+    static constexpr std::pair<int, int> get_block_offset(const int block_index, const int /* nblocks */) {
+        return { block_index * (QK_NVFP4 / 2), 0 };
+    }
+
+    static constexpr std::pair<int, int> get_d_offset(int nrows, int ncols, const int block_index) {
+        return { (ncols / 2 * nrows) + block_index * (QK_NVFP4 / QK_NVFP4_SUB), 0 };
+    }
+
+    static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }  // 2
+};
+
 }  // namespace ggml_sycl_reordered
 
 #endif  // GGML_SYCL_QUANTS_HPP

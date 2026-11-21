@@ -402,6 +402,7 @@ template <> struct fg_block_traits<block_q8_0>    { static constexpr int qk = QK
 template <> struct fg_block_traits<block_q2_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q3_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q4_0>    { static constexpr int qk = QK4_0; };
+template <> struct fg_block_traits<block_nvfp4>   { static constexpr int qk = QK_NVFP4; };
 template <> struct fg_block_traits<block_q4_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q5_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q6_K>    { static constexpr int qk = QK_K; };
@@ -713,6 +714,30 @@ static __dpct_inline__ void fg_stage_a(const block_q4_0 * __restrict__ xrow, con
     fg_decode_q4_0<E>(xrow[kb].qs, (float) xrow[kb].d, a);
 }
 
+// nvfp4: a k step (32 values) is half h of a 64-value block, sub-blocks 2h and 2h + 1. In sub-block s, byte j
+// of qs + 8s holds values j (low nibble) and j + 8 (high nibble); sc are the UE4M3 scales of the two sub-blocks.
+template <typename E>
+static __dpct_inline__ void fg_decode_nvfp4(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ sc,
+                                            typename E::pair * a) {
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const float     d = ggml_sycl_ue4m3_to_fp32(sc[t]);
+        const uint8_t * q = qs + 8 * t;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            a[8 * t + p]     = E::make(d * kvalues_mxfp4[q[2 * p] & 0xf], d * kvalues_mxfp4[q[2 * p + 1] & 0xf]);
+            a[8 * t + p + 4] = E::make(d * kvalues_mxfp4[q[2 * p] >> 4], d * kvalues_mxfp4[q[2 * p + 1] >> 4]);
+        }
+    }
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    const block_nvfp4 * blk = xrow + kb / 2;
+    const int           h   = kb % 2;
+    fg_decode_nvfp4<E>(blk->qs + 16 * h, blk->d + 2 * h, a);
+}
+
 template <typename E>
 static __dpct_inline__ void fg_stage_a(const block_q2_K * __restrict__ xrow, const int kb, typename E::pair * a) {
     FG_SUPERBLOCK(block_q2_K);
@@ -801,6 +826,18 @@ template <> struct fg_soa<block_q3_K> {
             a[2 * w]     = E::make(f * ((int) (v & 0xFF) - 4), f * ((int) ((v >> 8) & 0xFF) - 4));
             a[2 * w + 1] = E::make(f * ((int) ((v >> 16) & 0xFF) - 4), f * ((int) (v >> 24) - 4));
         }
+    }
+};
+
+template <> struct fg_soa<block_nvfp4> {
+    static constexpr bool supported = true;
+    // [qs][d], as reorder_qw_nvfp4_moe() writes each expert slice
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib, const int kb,
+                                      typename E::pair * a) {
+        const int h = kb % 2;
+        fg_decode_nvfp4<E>(x + ib * (QK_NVFP4 / 2) + 16 * h,
+                           x + nblocks * (QK_NVFP4 / 2) + ib * (QK_NVFP4 / QK_NVFP4_SUB) + 2 * h, a);
     }
 };
 
@@ -1089,7 +1126,7 @@ static void grouped_gemm_pack_b(const float * y, typename S::tsb * packed, const
 // q4_0, q8_0 and the k-quants take only the grouped path (q4_0: dense Q4_0 keeps its own reorder kernels). The plain kernel decodes A again for every BN columns
 // of a dense batch, and for these formats that costs more than the one dequantization of the library GEMM.
 template <typename T> static constexpr bool fg_plain_ok() {
-    return !std::is_same_v<T, block_q4_0> && !std::is_same_v<T, block_q8_0> && !std::is_same_v<T, block_q2_K> && !std::is_same_v<T, block_q3_K> &&
+    return !std::is_same_v<T, block_q4_0> && !std::is_same_v<T, block_nvfp4> && !std::is_same_v<T, block_q8_0> && !std::is_same_v<T, block_q2_K> && !std::is_same_v<T, block_q3_K> &&
            !std::is_same_v<T, block_q4_K> && !std::is_same_v<T, block_q5_K> &&
            !std::is_same_v<T, block_q6_K>;
 }
@@ -1124,6 +1161,7 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
         case GGML_TYPE_IQ1_S:   return fg_visit_layout<block_iq1_s>(reordered, f);
         case GGML_TYPE_IQ1_M:   return fg_visit_layout<block_iq1_m>(reordered, f);
         case GGML_TYPE_Q4_0:    return fg_visit_layout<block_q4_0>(reordered, f);
+        case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
         case GGML_TYPE_Q8_0:    return fg_visit_layout<block_q8_0>(reordered, f);
         case GGML_TYPE_Q2_K:    return fg_visit_layout<block_q2_K>(reordered, f);
         case GGML_TYPE_Q3_K:    return fg_visit_layout<block_q3_K>(reordered, f);
