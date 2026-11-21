@@ -15354,6 +15354,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // LOCAL-DEC-SHAPES: Inkling 2 (head 128, 8 KV heads x 3, attention sinks, a mask per query head or shared)
+    for (int64_t mh : { 1, 24 }) {
+        for (int64_t kv : { 512, 4096 }) {
+            for (int64_t nb : { 1, 2, 3, 4 }) {
+                for (bool v_view : { false, true }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0, 0,
+                        GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, true, v_view, 0, 0, mh));
+                }
+            }
+        }
+    }
     // LOCAL-DEC-SHAPES: q4_0 KV decode shapes (1-4 query tokens) of the models run on this box
     // {head size, KV heads, query heads per KV head}: Gemma 4 12B global / 26B global / sliding, Qwen3.8 27B, Ornith 9B,
     // Ornith / Qwen 3.6 35B MoE, LFM3 (head 128)
