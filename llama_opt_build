@@ -8,6 +8,23 @@ ONEAPI_VERSION="${ONEAPI_VERSION:-2026.0}"
 SYCL_DEVICE_ARCH="${SYCL_DEVICE_ARCH-lnl-m}"
 SYCL_BUILD="${SYCL_BUILD:-$ROOT_DIR/build-opt-sycl}"
 VULKAN_BUILD="${VULKAN_BUILD:-$ROOT_DIR/build-opt-vulkan}"
+BUILD_SYCL=1
+BUILD_VULKAN=1
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-sycl)   BUILD_SYCL=0; shift ;;
+        --no-vulkan) BUILD_VULKAN=0; shift ;;
+        -h|--help)
+            echo "Usage: $0 [--no-sycl] [--no-vulkan]"
+            exit 0
+            ;;
+        *)
+            echo "llama_opt_build: unknown option '$1'" >&2
+            exit 1
+            ;;
+    esac
+done
 
 die() {
     echo "llama_opt_build: $*" >&2
@@ -44,97 +61,105 @@ check_intel_opt ggml/src/ggml-sycl/ggml-sycl.cpp ggml_sycl_try_row_clip_fusion "
 check_intel_opt ggml/src/ggml-sycl/fattn-dec.cpp GGML_SYCL_FA_DEC_G3 "SYCL q4_0-KV DPAS decode attention for GQA 3 with sinks (Inkling 2)"
 echo "Intel Arc optimizations: present"
 
-if [[ ! -f "$ONEAPI_SETUP" ]]; then
-    die "oneAPI setvars.sh not found at $ONEAPI_SETUP"
+if [[ "$BUILD_SYCL" == 1 ]]; then
+    if [[ ! -f "$ONEAPI_SETUP" ]]; then
+        die "oneAPI setvars.sh not found at $ONEAPI_SETUP"
+    fi
+
+    echo "Loading Intel oneAPI environment..."
+    source "$ONEAPI_SETUP" >/dev/null
+
+    set -u
+
+    SYCL_CC="${SYCL_CC:-$(command -v icx || true)}"
+    SYCL_CXX="${SYCL_CXX:-$(command -v icpx || true)}"
+    if [[ -z "$SYCL_CC" || -z "$SYCL_CXX" ]]; then
+        die "icx/icpx were not found after loading oneAPI"
+    fi
+
+    ONEAPI_BASE="${ONEAPI_ROOT:-/opt/intel/oneapi}"
+    ONEAPI_LIB="$ONEAPI_BASE/$ONEAPI_VERSION/lib"
+    ONEAPI_UMF_LIB="$ONEAPI_BASE/umf/1.1/lib"
+    ONEAPI_COMPILER_LIB="$ONEAPI_BASE/compiler/$ONEAPI_VERSION/lib"
+    ONEAPI_RPATH="$ONEAPI_LIB;$ONEAPI_UMF_LIB;$ONEAPI_COMPILER_LIB"
+    ONEAPI_PREFIX="$ONEAPI_BASE;$ONEAPI_BASE/compiler/$ONEAPI_VERSION;$ONEAPI_BASE/mkl/$ONEAPI_VERSION;$ONEAPI_BASE/dnnl/$ONEAPI_VERSION"
+
+    if [[ -n "$SYCL_DEVICE_ARCH" ]]; then
+        SYCL_ARCH_ARGS=(-DGGML_SYCL_DEVICE_ARCH="$SYCL_DEVICE_ARCH")
+        echo "SYCL AOT device: $SYCL_DEVICE_ARCH"
+    else
+        SYCL_ARCH_ARGS=()
+        echo "SYCL AOT device: disabled"
+    fi
+
+    echo "== Configure SYCL =="
+    cmake -S "$ROOT_DIR" -B "$SYCL_BUILD" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER="$SYCL_CC" \
+        -DCMAKE_CXX_COMPILER="$SYCL_CXX" \
+        -DCMAKE_PREFIX_PATH="$ONEAPI_PREFIX" \
+        -DCMAKE_BUILD_RPATH="$ONEAPI_RPATH" \
+        -DCMAKE_INSTALL_RPATH="$ONEAPI_RPATH" \
+        -DBUILD_SHARED_LIBS=ON \
+        -DLLAMA_BUILD_SERVER=ON \
+        -DLLAMA_BUILD_EXAMPLES=ON \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DGGML_NATIVE=ON \
+        -DGGML_VULKAN=OFF \
+        -DGGML_SYCL=ON \
+        -DGGML_SYCL_TARGET=INTEL \
+        -DGGML_SYCL_DNN=ON \
+        -DGGML_SYCL_F16=ON \
+        -DGGML_SYCL_GRAPH=ON \
+        -DGGML_SYCL_HOST_MEM_FALLBACK=ON \
+        -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON \
+        "${SYCL_ARCH_ARGS[@]}"
+
+    echo "== Build SYCL =="
+    cmake --build "$SYCL_BUILD" --config Release \
+        --target llama-server llama-bench llama-cli llama-mtmd-cli llama-tts \
+        -j "$JOBS"
 fi
 
-echo "Loading Intel oneAPI environment..."
-source "$ONEAPI_SETUP" >/dev/null
+if [[ "$BUILD_VULKAN" == 1 ]]; then
+    echo "== Configure Vulkan =="
+    cmake -S "$ROOT_DIR" -B "$VULKAN_BUILD" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=ON \
+        -DLLAMA_BUILD_SERVER=ON \
+        -DLLAMA_BUILD_EXAMPLES=ON \
+        -DLLAMA_BUILD_TESTS=OFF \
+        -DGGML_NATIVE=ON \
+        -DGGML_SYCL=OFF \
+        -DGGML_VULKAN=ON \
+        -DGGML_VULKAN_DEBUG=OFF \
+        -DGGML_VULKAN_VALIDATE=OFF \
+        -DGGML_VULKAN_SHADER_DEBUG_INFO=OFF
 
-set -u
-
-SYCL_CC="${SYCL_CC:-$(command -v icx || true)}"
-SYCL_CXX="${SYCL_CXX:-$(command -v icpx || true)}"
-if [[ -z "$SYCL_CC" || -z "$SYCL_CXX" ]]; then
-    die "icx/icpx were not found after loading oneAPI"
+    echo "== Build Vulkan =="
+    cmake --build "$VULKAN_BUILD" --config Release \
+        --target llama-server llama-bench llama-cli llama-mtmd-cli llama-tts \
+        -j "$JOBS"
 fi
 
-ONEAPI_BASE="${ONEAPI_ROOT:-/opt/intel/oneapi}"
-ONEAPI_LIB="$ONEAPI_BASE/$ONEAPI_VERSION/lib"
-ONEAPI_UMF_LIB="$ONEAPI_BASE/umf/1.1/lib"
-ONEAPI_COMPILER_LIB="$ONEAPI_BASE/compiler/$ONEAPI_VERSION/lib"
-ONEAPI_RPATH="$ONEAPI_LIB;$ONEAPI_UMF_LIB;$ONEAPI_COMPILER_LIB"
-ONEAPI_PREFIX="$ONEAPI_BASE;$ONEAPI_BASE/compiler/$ONEAPI_VERSION;$ONEAPI_BASE/mkl/$ONEAPI_VERSION;$ONEAPI_BASE/dnnl/$ONEAPI_VERSION"
-
-if [[ -n "$SYCL_DEVICE_ARCH" ]]; then
-    SYCL_ARCH_ARGS=(-DGGML_SYCL_DEVICE_ARCH="$SYCL_DEVICE_ARCH")
-    echo "SYCL AOT device: $SYCL_DEVICE_ARCH"
-else
-    SYCL_ARCH_ARGS=()
-    echo "SYCL AOT device: disabled"
+if [[ "$BUILD_SYCL" == 1 ]]; then
+    echo "== Validate SYCL device =="
+    "$SYCL_BUILD/bin/llama-server" --version
+    if ! "$SYCL_BUILD/bin/llama-server" --list-devices; then
+        echo "WARNING: SYCL device enumeration failed in this shell; the SYCL build itself completed." >&2
+    fi
 fi
 
-echo "== Configure SYCL =="
-cmake -S "$ROOT_DIR" -B "$SYCL_BUILD" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER="$SYCL_CC" \
-    -DCMAKE_CXX_COMPILER="$SYCL_CXX" \
-    -DCMAKE_PREFIX_PATH="$ONEAPI_PREFIX" \
-    -DCMAKE_BUILD_RPATH="$ONEAPI_RPATH" \
-    -DCMAKE_INSTALL_RPATH="$ONEAPI_RPATH" \
-    -DBUILD_SHARED_LIBS=ON \
-    -DLLAMA_BUILD_SERVER=ON \
-    -DLLAMA_BUILD_EXAMPLES=ON \
-    -DLLAMA_BUILD_TESTS=OFF \
-    -DGGML_NATIVE=ON \
-    -DGGML_VULKAN=OFF \
-    -DGGML_SYCL=ON \
-    -DGGML_SYCL_TARGET=INTEL \
-    -DGGML_SYCL_DNN=ON \
-    -DGGML_SYCL_F16=ON \
-    -DGGML_SYCL_GRAPH=ON \
-    -DGGML_SYCL_HOST_MEM_FALLBACK=ON \
-    -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON \
-    "${SYCL_ARCH_ARGS[@]}"
-
-echo "== Build SYCL =="
-cmake --build "$SYCL_BUILD" --config Release \
-    --target llama-server llama-bench llama-cli llama-mtmd-cli llama-tts \
-    -j "$JOBS"
-
-echo "== Configure Vulkan =="
-cmake -S "$ROOT_DIR" -B "$VULKAN_BUILD" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DBUILD_SHARED_LIBS=ON \
-    -DLLAMA_BUILD_SERVER=ON \
-    -DLLAMA_BUILD_EXAMPLES=ON \
-    -DLLAMA_BUILD_TESTS=OFF \
-    -DGGML_NATIVE=ON \
-    -DGGML_SYCL=OFF \
-    -DGGML_VULKAN=ON \
-    -DGGML_VULKAN_DEBUG=OFF \
-    -DGGML_VULKAN_VALIDATE=OFF \
-    -DGGML_VULKAN_SHADER_DEBUG_INFO=OFF
-
-echo "== Build Vulkan =="
-cmake --build "$VULKAN_BUILD" --config Release \
-    --target llama-server llama-bench llama-cli llama-mtmd-cli llama-tts \
-    -j "$JOBS"
-
-echo "== Validate SYCL device =="
-"$SYCL_BUILD/bin/llama-server" --version
-if ! "$SYCL_BUILD/bin/llama-server" --list-devices; then
-    echo "WARNING: SYCL device enumeration failed in this shell; the SYCL build itself completed." >&2
-fi
-
-echo "== Validate Vulkan device =="
-"$VULKAN_BUILD/bin/llama-server" --version
-if ! "$VULKAN_BUILD/bin/llama-server" --list-devices; then
-    echo "WARNING: Vulkan device enumeration failed in this shell; the Vulkan build itself completed." >&2
+if [[ "$BUILD_VULKAN" == 1 ]]; then
+    echo "== Validate Vulkan device =="
+    "$VULKAN_BUILD/bin/llama-server" --version
+    if ! "$VULKAN_BUILD/bin/llama-server" --list-devices; then
+        echo "WARNING: Vulkan device enumeration failed in this shell; the Vulkan build itself completed." >&2
+    fi
 fi
 
 echo
 echo "Build complete."
-echo "SYCL server:   $SYCL_BUILD/bin/llama-server"
-echo "Vulkan server: $VULKAN_BUILD/bin/llama-server"
+[[ "$BUILD_SYCL" == 1 ]]   && echo "SYCL server:   $SYCL_BUILD/bin/llama-server"
+[[ "$BUILD_VULKAN" == 1 ]] && echo "Vulkan server: $VULKAN_BUILD/bin/llama-server"
 
