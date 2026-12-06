@@ -385,15 +385,14 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq4_xs, MR> {
         grouped_gemm_esimd::simd<uint32_t, MR> sl;  // scales_l, 4 bytes
     };
 
-    static constexpr grouped_gemm_esimd::field      QS = { 0, QK_K / 2, 8 }, D = { QK_K / 2, 2, 0 },
-                                                    SH = { QK_K / 2 + 2, 2, 2 }, SL = { QK_K / 2 + 4, 4, 4 };
+    static constexpr grouped_gemm_esimd::field      QS = { 0, QK_K / 2, 8 }, REC = { QK_K / 2, 8, 0 };
     static bool ok(const int K, const bool) { return K % qk == 0; }
     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
         using namespace grouped_gemm_esimd;
-        simd<uint16_t, MR> dh = s.u16(D, ib, 0);
+        simd<uint16_t, MR> dh = s.u16(REC, ib, 0);
         sb.d  = simd<sycl::half, MR>(dh.template bit_cast_view<sycl::half>());
-        sb.sh = s.u16(SH, ib, 0);
-        sb.sl = s.u32(SL, ib, 0);
+        sb.sh = s.u16(REC, ib, 2);
+        sb.sl = s.u32(REC, ib, 4);
     }
     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
         using namespace grouped_gemm_esimd;

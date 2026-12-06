@@ -5141,6 +5141,15 @@ static bool reorder_qw_iq4(uint8_t * data_device, size_t size, dpct::queue_ptr s
         }, stream);
 }
 
+static bool reorder_qw_iq4_xs_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    for (int64_t e = 0; e < n_expert; ++e) {
+        if (!reorder_qw_iq4<block_iq4_xs>(data_device + e * expert_bytes, expert_bytes, stream)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     uint8_t * data_device = (uint8_t *) src0->data;
     size_t ncols = src0->ne[0];
@@ -5168,6 +5177,8 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
                 return reorder_qw_mxfp4_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_NVFP4:
                 return reorder_qw_nvfp4_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_IQ4_XS:
+                return reorder_qw_iq4_xs_moe(data_device, src0->nb[2], src0->ne[2], stream);
             default:
                 return false;
         }
@@ -5259,9 +5270,14 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (src0->type == GGML_TYPE_NVFP4 && !nvfp4_moe) {
         return;
     }
+    // GGML_SYCL_MOE_IQ4_XS_REORDER=1 reorders IQ4_XS experts into the SoA layout used by the fused MoE kernels
+    static const bool iq4_xs_moe = ggml_sycl_get_env("GGML_SYCL_MOE_IQ4_XS_REORDER", 0) != 0;
+    if (src0->type == GGML_TYPE_IQ4_XS && !iq4_xs_moe) {
+        return;
+    }
     if (src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q3_K && src0->type != GGML_TYPE_Q4_K &&
         src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 &&
-        src0->type != GGML_TYPE_NVFP4) {
+        src0->type != GGML_TYPE_NVFP4 && src0->type != GGML_TYPE_IQ4_XS) {
         return;
     }
     // The NVFP4 reorder kernels load 8-byte nibble groups and 16-byte activation groups.
