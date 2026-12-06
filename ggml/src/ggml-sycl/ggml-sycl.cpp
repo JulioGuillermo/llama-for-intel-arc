@@ -7102,7 +7102,7 @@ static int ggml_sycl_try_situ_fusion(ggml_backend_sycl_context & ctx, const ggml
 // Hyper-connections combine gate (build_hc_combine, twice per layer): SIGMOID(inject) -> SCALE(2.0) -> DSV4_HC_POST.
 // The fused kernel applies 2*sigmoid to the raw inject, so the two small kernels are elided.
 static int ggml_sycl_try_hc_post_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
-    static const bool on = ggml_sycl_get_env("GGML_SYCL_FUSE_HC", 0) != 0;
+    static const bool on = ggml_sycl_get_env("GGML_SYCL_FUSE_HC", 1) != 0;
     if (!on || !g_ggml_sycl_enable_fusion || i + 2 >= cgraph->n_nodes) {
         return 0;
     }
