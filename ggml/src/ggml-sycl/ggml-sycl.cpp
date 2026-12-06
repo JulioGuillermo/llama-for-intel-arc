@@ -7099,6 +7099,37 @@ static int ggml_sycl_try_situ_fusion(ggml_backend_sycl_context & ctx, const ggml
 }
 
 
+// Hyper-connections combine gate (build_hc_combine, twice per layer): SIGMOID(inject) -> SCALE(2.0) -> DSV4_HC_POST.
+// The fused kernel applies 2*sigmoid to the raw inject, so the two small kernels are elided.
+static int ggml_sycl_try_hc_post_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool on = ggml_sycl_get_env("GGML_SYCL_FUSE_HC", 0) != 0;
+    if (!on || !g_ggml_sycl_enable_fusion || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 2 })) {
+        return 0;
+    }
+    if (ggml_get_unary_op(cgraph->nodes[i]) != GGML_UNARY_OP_SIGMOID ||
+        !ggml_check_edges(cgraph, i, { { 1, 0, 0 }, { 2, 2, 1 } })) {
+        return 0;
+    }
+    ggml_tensor * const * n   = cgraph->nodes + i;
+    if (ggml_get_op_params_f32(n[1], 0) != 2.0f || n[2]->src[3] != nullptr) {
+        return 0;
+    }
+    const ggml_tensor * x        = n[2]->src[0];
+    const ggml_tensor * residual = n[2]->src[1];
+    const ggml_tensor * inject   = n[0]->src[0];
+    ggml_tensor *       out      = n[2];
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || inject->type != GGML_TYPE_F32 ||
+        out->type != GGML_TYPE_F32 || inject->nb[0] != sizeof(float) ||
+        !ggml_sycl_fusion_no_overlap(out, { x, residual, inject })) {
+        return 0;
+    }
+    ggml_sycl_op_dsv4_hc_post_sigmoid(ctx, out, inject);
+    return 2;
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -7150,6 +7181,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if (node->op == GGML_OP_SCALE) {
             const int skip = ggml_sycl_try_situ_fusion(*sycl_ctx, cgraph, i);
+            if (skip > 0) {
+                i += skip;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+            const int skip = ggml_sycl_try_hc_post_fusion(*sycl_ctx, cgraph, i);
             if (skip > 0) {
                 i += skip;
                 continue;
